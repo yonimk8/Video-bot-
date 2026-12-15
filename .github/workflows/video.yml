@@ -14,6 +14,11 @@ jobs:
         run: edge-tts --voice am-ET-AmehaNeural --text "ሰላም፣ ይህ የመጀመሪያ የሙከራ ቪዲዮ ነው።" --write-media voice.mp3
       - name: Make video
         run: ffmpeg -f lavfi -i color=c=black:s=1280x720:r=25 -i voice.mp3 -shortest -c:v libx264 -c:a aac -pix_fmt yuv420p out.mp4
+      - name: Send to Telegram
+        run: |
+          TOKEN="9253261060:AAFRbWBQaDt61lSmt6sV7qoKKr0p4mg46LE"
+          CHAT_ID="6435646709"
+          curl -s -F chat_id="$CHAT_ID" -F video=@out.mp4 -F caption="የሙከራ ቪዲዮ" "https://api.telegram.org/bot$TOKEN/sendVideo"
       - uses: actions/upload-artifact@v4
         with:
           name: video
