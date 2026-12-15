@@ -1,25 +1,183 @@
 name: Video
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: "ርዕስ"
+        default: "የአክሱም መንግሥት ታሪክ"
 jobs:
   make:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - name: Install ffmpeg
+      - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
-      - name: Install edge-tts
-        run: pip install edge-tts
-      - name: Make voice
-        run: edge-tts --voice am-ET-AmehaNeural --text "ሰላም፣ ይህ የመጀመሪያ የሙከራ ቪዲዮ ነው።" --write-media voice.mp3
-      - name: Make video
-        run: ffmpeg -f lavfi -i color=c=black:s=1280x720:r=25 -i voice.mp3 -shortest -c:v libx264 -c:a aac -pix_fmt yuv420p out.mp4
-      - name: Send to Telegram
+          sudo apt-get install -y ffmpeg fonts-noto-core
+          pip install edge-tts requests
+      - name: Make documentary
+        env:
+          TOPIC: ${{ github.event.inputs.topic }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TG_TOKEN: "9253261060:AAFRbWBQaDt61lSmt6sV7qoKKr0p4mg46LE"
+          TG_CHAT: "6435646709"
         run: |
-          TOKEN="9253261060:AAFRbWBQaDt61lSmt6sV7qoKKr0p4mg46LE"
-          CHAT_ID="6435646709"
-          curl -s -F chat_id="$CHAT_ID" -F video=@out.mp4 -F caption="የሙከራ ቪዲዮ" "https://api.telegram.org/bot$TOKEN/sendVideo"
+          python - <<'PYEOF'
+          import os, json, subprocess, requests, time
+
+          TOPIC = os.environ["TOPIC"]
+          KEY = os.environ["GEMINI_API_KEY"]
+          TOKEN = os.environ["TG_TOKEN"]
+          CHAT = os.environ["TG_CHAT"]
+          UA = {"User-Agent": "AmharicDocBot/1.0 (educational project)"}
+          MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]
+          SCENES = 12
+
+          def gemini(prompt):
+              last = None
+              for m in MODELS:
+                  try:
+                      r = requests.post(
+                          "https://generativelanguage.googleapis.com/v1beta/models/" + m + ":generateContent",
+                          headers={"x-goog-api-key": KEY, "Content-Type": "application/json"},
+                          json={"contents": [{"parts": [{"text": prompt}]}],
+                                "generationConfig": {"responseMimeType": "application/json"}},
+                          timeout=180)
+                      r.raise_for_status()
+                      text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                      return json.loads(text)
+                  except Exception as e:
+                      last = e
+                      print("Gemini model failed:", m, e)
+              raise SystemExit("Gemini failed: " + str(last))
+
+          def wiki_text(title):
+              try:
+                  r = requests.get("https://en.wikipedia.org/w/api.php", params={
+                      "action": "query", "generator": "search", "gsrsearch": title,
+                      "gsrlimit": 1, "prop": "extracts", "explaintext": 1,
+                      "exlimit": 1, "format": "json"}, headers=UA, timeout=60)
+                  for p in r.json().get("query", {}).get("pages", {}).values():
+                      return p.get("extract", "")[:12000]
+              except Exception as e:
+                  print("wiki failed", e)
+              return ""
+
+          used = set()
+          def get_image(query, path):
+              words = query.split()
+              for q in [query, " ".join(words[:2]), words[0] if words else ""]:
+                  if not q:
+                      continue
+                  try:
+                      r = requests.get("https://commons.wikimedia.org/w/api.php", params={
+                          "action": "query", "generator": "search", "gsrnamespace": 6,
+                          "gsrsearch": q, "gsrlimit": 10, "prop": "imageinfo",
+                          "iiprop": "url|mime", "iiurlwidth": 1280, "format": "json"},
+                          headers=UA, timeout=60)
+                      pages = sorted(r.json().get("query", {}).get("pages", {}).values(),
+                                     key=lambda p: p.get("index", 0))
+                      for p in pages:
+                          info = p.get("imageinfo", [{}])[0]
+                          u = info.get("thumburl") or info.get("url")
+                          if info.get("mime") in ("image/jpeg", "image/png") and u and u not in used:
+                              img = requests.get(u, headers=UA, timeout=60)
+                              if img.status_code == 200 and len(img.content) > 5000:
+                                  open(path, "wb").write(img.content)
+                                  used.add(u)
+                                  return True
+                  except Exception as e:
+                      print("image failed", q, e)
+                  time.sleep(1)
+              return False
+
+          def ts(s):
+              h = int(s // 3600); m = int(s % 3600 // 60); sec = s % 60
+              return "%02d:%02d:%02d,%03d" % (h, m, int(sec), int((sec - int(sec)) * 1000))
+
+          def make_srt(text, dur, path):
+              words = text.split()
+              chunks = [" ".join(words[i:i + 6]) for i in range(0, len(words), 6)]
+              total = sum(len(c) for c in chunks) or 1
+              t = 0.0
+              out = []
+              for n, c in enumerate(chunks, 1):
+                  d = dur * len(c) / total
+                  out.append("%d\n%s --> %s\n%s\n" % (n, ts(t), ts(t + d), c))
+                  t += d
+              open(path, "w", encoding="utf-8").write("\n".join(out))
+
+          def run(cmd):
+              subprocess.run(cmd, check=True)
+
+          print("1) Finding English title")
+          plan = gemini('The documentary topic is in Amharic: "' + TOPIC +
+                        '". Reply as JSON: {"english_title": "<short English Wikipedia search phrase for this topic>"}')
+          english = plan.get("english_title", TOPIC)
+          print("English title:", english)
+
+          print("2) Reading Wikipedia")
+          source = wiki_text(english)
+
+          print("3) Writing Amharic script")
+          prompt = (
+              "You are a documentary writer. Write a documentary in natural, correct Amharic about: " + TOPIC +
+              " (English: " + english + "). Use ONLY facts from the source text below or very well-known facts. "
+              "Do not invent dates, names or numbers. Calm, clear narration style.\n"
+              "Reply as JSON: {\"title\": \"<Amharic title>\", \"scenes\": [{\"narration\": \"<2-3 Amharic sentences>\", "
+              "\"image_query\": \"<2-4 English keywords to find a matching photo on Wikimedia Commons>\"}]} "
+              "with exactly " + str(SCENES) + " scenes.\n\nSOURCE:\n" + source)
+          script = gemini(prompt)
+          title = script.get("title", TOPIC)
+          scenes = script["scenes"]
+
+          clips = []
+          for i, sc in enumerate(scenes):
+              print("Scene", i + 1, "of", len(scenes))
+              text = sc["narration"].strip()
+              open("t%d.txt" % i, "w", encoding="utf-8").write(text)
+              run(["edge-tts", "--voice", "am-ET-AmehaNeural", "--file", "t%d.txt" % i,
+                   "--write-media", "a%d.mp3" % i])
+              dur = float(subprocess.check_output(
+                  ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                   "-of", "csv=p=0", "a%d.mp3" % i]).decode().strip())
+              img = "i%d.jpg" % i
+              if not get_image(sc.get("image_query", english), img):
+                  run(["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=0x1a1a2e:s=1280x720:d=1",
+                       "-frames:v", "1", img])
+              time.sleep(1)
+              make_srt(text, dur, "s%d.srt" % i)
+              frames = int((dur + 0.3) * 25) + 5
+              vf = ("scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,"
+                    "zoompan=z='min(zoom+0.0005,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+                    ":d=" + str(frames) + ":s=1280x720:fps=25,"
+                    "subtitles=s%d.srt:force_style='FontName=Noto Sans Ethiopic,FontSize=20,Outline=2,MarginV=30'" % i)
+              run(["ffmpeg", "-y", "-i", img, "-i", "a%d.mp3" % i, "-vf", vf, "-af", "apad",
+                   "-t", "%.2f" % (dur + 0.3), "-c:v", "libx264", "-preset", "veryfast",
+                   "-crf", "28", "-pix_fmt", "yuv420p", "-r", "25",
+                   "-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "2", "c%d.mp4" % i])
+              clips.append("c%d.mp4" % i)
+
+          print("4) Joining clips")
+          open("list.txt", "w").write("".join("file '%s'\n" % c for c in clips))
+          run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "final.mp4"])
+
+          size = os.path.getsize("final.mp4") / 1048576
+          print("Video size MB:", round(size, 1))
+
+          print("5) Sending to Telegram")
+          caption = (title + "\n\nምንጭ: Wikipedia, Wikimedia Commons\nስክሪፕቱ በ AI የተጻፈ ነው።")[:1000]
+          with open("final.mp4", "rb") as f:
+              r = requests.post("https://api.telegram.org/bot" + TOKEN + "/sendVideo",
+                                data={"chat_id": CHAT, "caption": caption, "supports_streaming": "true"},
+                                files={"video": f}, timeout=900)
+          print("Telegram status:", r.status_code, r.text[:300])
+          if not r.ok:
+              raise SystemExit("Telegram send failed")
+          PYEOF
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: video
-          path: out.mp4
+          path: final.mp4
+          if-no-files-found: ignore
