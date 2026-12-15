@@ -1,0 +1,13 @@
+name: Video
+on: workflow_dispatch
+jobs:
+  make:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pip install edge-tts
+      - run: edge-tts --voice am-ET-AmehaNeural --text "ሰላም፣ ይህ የመጀመሪያ የሙከራ ቪዲዮ ነው።" --write-media voice.mp3
+      - run: ffmpeg -f lavfi -i color=c=black:s=1280x720:r=25 -i voice.mp3 -shortest -c:v libx264 -c:a aac -pix_fmt yuv420p out.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video
+          path: out.mp4
